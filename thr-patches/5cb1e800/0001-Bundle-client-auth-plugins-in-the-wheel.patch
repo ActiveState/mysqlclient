@@ -1,0 +1,215 @@
+From 4b33c7913f70027848b65ef7bf5a0d4c54c2c7c7 Mon Sep 17 00:00:00 2001
+From: icanhasmath <marcg@activestate.com>
+Date: Tue, 8 Dec 2026 15:48:21 -0600
+Subject: [PATCH] Bundle client auth plugins in the wheel (1.4.6.post2)
+
+Connector/C loads its authentication plugins (caching_sha2_password,
+sha256_password, client_ed25519) with dlopen() at connect time. They are
+not DT_NEEDED by MySQLdb/_mysql.so, so a wheel repair tool copies
+libmariadb but leaves them out, and the library looks for them in the
+absolute plugin directory it was built with. A pip-installed wheel then
+cannot log in to a MySQL 8 account that uses caching_sha2_password, the
+server default:
+
+    OperationalError (1045, 'Plugin caching_sha2_password could not be
+    loaded: .../lib/mariadb/plugin/caching_sha2_password.so: cannot open
+    shared object file: No such file or directory')
+
+When MYSQLCLIENT_BUNDLE_PLUGIN_DIR names the Connector/C plugin
+directory, setup copies the three plugins to MySQLdb/plugin/ and installs
+them as package data; a missing plugin fails the build. auditwheel then
+relinks them to the libcrypto it grafts into mysqlclient.libs.
+_default_plugin_dir() now looks in MySQLdb/plugin first, then the
+Platform runtime layout (<root>/usr/lib/plugin) as before.
+---
+ HISTORY.rst              | 16 ++++++++++++++++
+ MySQLdb/connections.py   | 28 ++++++++++++++++-----------
+ metadata.cfg             |  2 +-
+ setup_posix.py           | 41 +++++++++++++++++++++++++++++++++++++++-
+ tests/test_plugin_dir.py | 39 ++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 113 insertions(+), 13 deletions(-)
+ create mode 100644 tests/test_plugin_dir.py
+
+diff --git a/HISTORY.rst b/HISTORY.rst
+index aef6e2b..ba875d2 100644
+--- a/HISTORY.rst
++++ b/HISTORY.rst
+@@ -1,3 +1,19 @@
++============================
++ What's new in 1.4.6.post2
++============================
++
++Release: 2026-12-08
++
++ActiveState build.
++
++* The wheel now carries the client authentication plugins
++  ``caching_sha2_password``, ``sha256_password`` and ``client_ed25519`` in
++  ``MySQLdb/plugin/``, and ``plugin_dir`` defaults to that directory. This
++  fixes ``OperationalError (1045, 'Plugin caching_sha2_password could not be
++  loaded: ...')`` when logging in to MySQL 8 from a pip-installed wheel.
++  Set ``MYSQLCLIENT_BUNDLE_PLUGIN_DIR`` to the Connector/C plugin directory
++  at build time to bundle them.
++
+ ============================
+  What's new in 1.4.6.post1
+ ============================
+diff --git a/MySQLdb/connections.py b/MySQLdb/connections.py
+index 8bd70ba..c53879c 100644
+--- a/MySQLdb/connections.py
++++ b/MySQLdb/connections.py
+@@ -18,21 +18,27 @@ from MySQLdb._exceptions import (
+ 
+ 
+ def _default_plugin_dir():
+-    """Locate the bundled client auth plugins relative to this package.
++    """Locate the client auth plugins bundled with this package.
+ 
+     The bundled MariaDB Connector/C is built with an absolute default plugin
+-    directory (e.g. /usr/lib/plugin) that does not survive relocation of the
+-    runtime, so auth plugins such as caching_sha2_password.so are not found
+-    when the runtime is installed elsewhere. The plugins ship alongside this
+-    package -- this module lives at
+-    <root>/usr/lib/python2.7/site-packages/MySQLdb while the plugins are at
+-    <root>/usr/lib/plugin -- so derive the directory from our own location.
+-    Returns None if no such directory exists (e.g. a non-relocated build).
++    directory that does not exist where the package is installed, so auth
++    plugins such as caching_sha2_password.so are not found and MySQL 8
++    logins fail. Look, in order, for:
++
++    1. MySQLdb/plugin, where a wheel built with
++       MYSQLCLIENT_BUNDLE_PLUGIN_DIR carries the plugins;
++    2. <root>/usr/lib/plugin, where a Platform runtime installs them when
++       this module lives at <root>/usr/lib/python2.7/site-packages/MySQLdb.
++
++    Returns None if neither exists, leaving the library default in place.
+     """
+     here = os.path.dirname(os.path.abspath(__file__))
+-    candidate = os.path.normpath(os.path.join(here, '..', '..', '..', 'plugin'))
+-    if os.path.isdir(candidate):
+-        return candidate
++    for candidate in (
++        os.path.join(here, 'plugin'),
++        os.path.normpath(os.path.join(here, '..', '..', '..', 'plugin')),
++    ):
++        if os.path.isdir(candidate):
++            return candidate
+     return None
+ 
+ # Mapping from MySQL charset name to Python codec name
+diff --git a/metadata.cfg b/metadata.cfg
+index 0b9d55e..961ea51 100644
+--- a/metadata.cfg
++++ b/metadata.cfg
+@@ -1,5 +1,5 @@
+ [metadata]
+-version: 1.4.6
++version: 1.4.6.post2
+ version_info: (1,4,6,'final',0)
+ description: Python interface to MySQL
+ author: Inada Naoki
+diff --git a/setup_posix.py b/setup_posix.py
+index 0c0f7e1..308b24e 100644
+--- a/setup_posix.py
++++ b/setup_posix.py
+@@ -1,4 +1,4 @@
+-import os, sys
++import os, shutil, sys
+ try:
+     from ConfigParser import SafeConfigParser
+ except ImportError:
+@@ -119,7 +119,46 @@ def get_config():
+     if static:
+         ext_options['language'] = 'c++'
+ 
++    bundle_auth_plugins(metadata)
++
+     return metadata, ext_options
+ 
++
++# Client authentication plugins that Connector/C loads with dlopen() at
++# connect time. They are not DT_NEEDED by the extension, so a wheel repair
++# tool never copies them; without them a MySQL 8 account that uses
++# caching_sha2_password (the server default) cannot log in.
++BUNDLED_AUTH_PLUGINS = (
++    'caching_sha2_password.so',
++    'sha256_password.so',
++    'client_ed25519.so',
++)
++
++
++def bundle_auth_plugins(metadata):
++    """Ship the client auth plugins inside the MySQLdb package.
++
++    Set MYSQLCLIENT_BUNDLE_PLUGIN_DIR to the Connector/C plugin directory
++    (for example <prefix>/lib/mariadb/plugin). Each plugin in
++    BUNDLED_AUTH_PLUGINS is copied to MySQLdb/plugin/ and installed as
++    package data; MySQLdb.connections points the client library there.
++    A missing plugin is an error, so a build never ships without one.
++    """
++    src = os.environ.get('MYSQLCLIENT_BUNDLE_PLUGIN_DIR')
++    if not src:
++        return
++    dest = os.path.join('MySQLdb', 'plugin')
++    if os.path.isdir(dest):
++        shutil.rmtree(dest)
++    os.makedirs(dest)
++    for name in BUNDLED_AUTH_PLUGINS:
++        path = os.path.join(src, name)
++        if not os.path.isfile(path):
++            raise EnvironmentError(
++                'MYSQLCLIENT_BUNDLE_PLUGIN_DIR=%s has no %s' % (src, name))
++        shutil.copy2(path, os.path.join(dest, name))
++    metadata['packages'] = ['MySQLdb']
++    metadata['package_data'] = {'MySQLdb': ['plugin/*.so']}
++
+ if __name__ == "__main__":
+     sys.stderr.write("""You shouldn't be running this directly; it is used by setup.py.""")
+diff --git a/tests/test_plugin_dir.py b/tests/test_plugin_dir.py
+new file mode 100644
+index 0000000..f639228
+--- /dev/null
++++ b/tests/test_plugin_dir.py
+@@ -0,0 +1,39 @@
++"""_default_plugin_dir() finds bundled client auth plugins (no server needed)."""
++import os
++import shutil
++import tempfile
++import unittest
++
++from MySQLdb import connections
++
++
++class DefaultPluginDirTest(unittest.TestCase):
++    def setUp(self):
++        self.root = tempfile.mkdtemp()
++        self.pkg = os.path.join(self.root, 'usr', 'lib', 'python2.7',
++                                'site-packages', 'MySQLdb')
++        os.makedirs(self.pkg)
++        self._orig = connections.__file__
++        connections.__file__ = os.path.join(self.pkg, 'connections.py')
++
++    def tearDown(self):
++        connections.__file__ = self._orig
++        shutil.rmtree(self.root)
++
++    def test_none_when_no_plugin_dir(self):
++        self.assertIsNone(connections._default_plugin_dir())
++
++    def test_platform_runtime_layout(self):
++        legacy = os.path.join(self.root, 'usr', 'lib', 'plugin')
++        os.makedirs(legacy)
++        self.assertEqual(connections._default_plugin_dir(), legacy)
++
++    def test_bundled_dir_wins(self):
++        os.makedirs(os.path.join(self.root, 'usr', 'lib', 'plugin'))
++        bundled = os.path.join(self.pkg, 'plugin')
++        os.makedirs(bundled)
++        self.assertEqual(connections._default_plugin_dir(), bundled)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.43.0
+
